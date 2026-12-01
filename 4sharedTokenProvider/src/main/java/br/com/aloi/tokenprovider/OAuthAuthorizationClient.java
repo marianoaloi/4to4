@@ -1,8 +1,12 @@
 package br.com.aloi.tokenprovider;
 
-
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.model.UpdateOptions;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import lombok.extern.slf4j.Slf4j;
 import org.bson.Document;
 
 import java.io.IOException;
@@ -17,11 +21,15 @@ import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -31,11 +39,21 @@ import java.util.concurrent.TimeoutException;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import static com.mongodb.client.model.Filters.eq;
+
 /** Runs the interactive OAuth 1.0a flow when no usable accessor is stored. */
+@Slf4j
 final class OAuthAuthorizationClient {
     private static final String CALLBACK_PATH = "/oauth/callback";
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
+
+    private static final List<DateTimeFormatter> DATE_FORMATTERS = List.of(
+            DateTimeFormatter.RFC_1123_DATE_TIME,
+            DateTimeFormatter.ofPattern("EEE, dd-MMM-yyyy HH:mm:ss z", Locale.US),
+            DateTimeFormatter.ofPattern("EEE, dd-MMM-yy HH:mm:ss z", Locale.US),
+            DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss yyyy", Locale.US)
+    );
 
     private final ProviderSettings settings;
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
@@ -68,14 +86,14 @@ final class OAuthAuthorizationClient {
             Callback callback = null;
             if (accountCookies != null && !accountCookies.isEmpty()) {
                 try {
-                    callback = authorizeWithCookies(authorizationUri, callbackUri, accountCookies);
+                    callback = authorizeWithCookies(login, authorizationUri, callbackUri, accountCookies);
                 } catch (IOException | RuntimeException e) {
-                    System.out.printf("Saved-cookie authorization request failed for %s; opening browser fallback.%n", login);
+                    log.info("Saved-cookie authorization request failed for {}; opening browser fallback.", login);
                 }
             }
             if (callback == null) {
-                System.out.printf("Saved cookies could not complete authorization for %s; opening browser.%n", login);
-                System.out.printf("If the browser does not open, visit:%n%s%n", authorizationUri);
+                log.info("Saved cookies could not complete authorization for {}; opening browser.", login);
+                log.info("If the browser does not open, visit:\n{}", authorizationUri);
                 // Node/Puppeteer is only needed when saved cookies cannot complete authorization.
                 InteractiveLogin.authorize(login, authorizationUri);
                 callback = callbackResult.get(settings.authorizationTimeout().toMillis(), TimeUnit.MILLISECONDS);
@@ -115,11 +133,18 @@ final class OAuthAuthorizationClient {
     /** Try the authorization redirects with the stored 4shared cookies, without starting a browser. */
     private Callback authorizeWithCookies(URI authorizationUri, URI callbackUri, List<Document> cookieDocuments)
             throws IOException, InterruptedException {
+        return authorizeWithCookies(null, authorizationUri, callbackUri, cookieDocuments);
+    }
+
+    private Callback authorizeWithCookies(String login, URI authorizationUri, URI callbackUri, List<Document> cookieDocuments)
+            throws IOException, InterruptedException {
         CookieManager cookieManager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
         addCookies(cookieManager, authorizationUri, cookieDocuments);
         if (cookieManager.getCookieStore().getCookies().isEmpty()) {
             return null;
         }
+
+        List<Document> currentCookieDocuments = cookieDocuments == null ? new ArrayList<>() : new ArrayList<>(cookieDocuments);
 
         java.net.http.HttpClient cookieHttp = java.net.http.HttpClient.newBuilder()
                 .connectTimeout(HTTP_TIMEOUT)
@@ -133,6 +158,11 @@ final class OAuthAuthorizationClient {
                     .GET()
                     .build();
             var response = cookieHttp.send(request, java.net.http.HttpResponse.BodyHandlers.discarding());
+            List<Document> responseCookies = extractResponseCookies(response, current);
+            if (!responseCookies.isEmpty()) {
+                currentCookieDocuments = mergeCookies(currentCookieDocuments, responseCookies);
+                saveCookies(login, currentCookieDocuments);
+            }
             int status = response.statusCode();
             if (status < 300 || status >= 400) {
                 // A rendered login/consent page needs the interactive browser flow.
@@ -162,6 +192,164 @@ final class OAuthAuthorizationClient {
             current = next;
         }
         return null;
+    }
+
+    private void saveCookies(String login, List<Document> cookies) {
+        if (login == null || login.isBlank() || cookies == null || cookies.isEmpty()) {
+            return;
+        }
+        if (settings == null || settings.mongoUri() == null || settings.mongoUri().isBlank()) {
+            return;
+        }
+        try (MongoClient client = MongoClients.create(settings.mongoUri())) {
+            MongoCollection<Document> collection = client
+                    .getDatabase(settings.database())
+                    .getCollection(settings.accountCollection());
+            collection.updateOne(
+                    eq("_id", login),
+                    new Document("$set", new Document("cookies", cookies)));
+            log.info("Saved {} response cookies in the account register for {}.", cookies.size(), login);
+        } catch (Exception e) {
+            log.warn("Could not save cookies in the account register for {}: {}", login, e.getMessage());
+        }
+    }
+
+    static List<Document> extractResponseCookies(java.net.http.HttpResponse<?> response, URI requestUri) {
+        return response == null ? List.of() : extractResponseCookies(response.headers(), requestUri);
+    }
+
+    static List<Document> extractResponseCookies(java.net.http.HttpHeaders headers, URI requestUri) {
+        List<Document> documents = new ArrayList<>();
+        if (headers == null) {
+            return documents;
+        }
+        List<String> setCookieHeaders = new ArrayList<>();
+        setCookieHeaders.addAll(headers.allValues("Set-Cookie"));
+        setCookieHeaders.addAll(headers.allValues("Set-Cookie2"));
+        if (setCookieHeaders.isEmpty()) {
+            return documents;
+        }
+
+        String defaultDomain = requestUri == null ? null : requestUri.getHost();
+        long nowSeconds = Instant.now().getEpochSecond();
+
+        for (String header : setCookieHeaders) {
+            try {
+                List<HttpCookie> cookies = HttpCookie.parse(header);
+                for (HttpCookie cookie : cookies) {
+                    String domain = cookie.getDomain();
+                    if (domain == null || domain.isBlank()) {
+                        domain = defaultDomain;
+                    }
+                    String path = cookie.getPath();
+                    if (path == null || path.isBlank()) {
+                        path = "/";
+                    }
+                    Document doc = new Document("name", cookie.getName())
+                            .append("value", cookie.getValue())
+                            .append("domain", domain)
+                            .append("path", path)
+                            .append("secure", cookie.getSecure())
+                            .append("httpOnly", cookie.isHttpOnly());
+
+                    Double expires = null;
+                    if (cookie.getMaxAge() > 0) {
+                        expires = (double) (nowSeconds + cookie.getMaxAge());
+                    } else if (cookie.getMaxAge() == 0) {
+                        expires = 0.0;
+                    } else {
+                        expires = parseExpires(header);
+                    }
+                    if (expires != null) {
+                        doc.append("expires", expires);
+                    }
+                    documents.add(doc);
+                }
+            } catch (IllegalArgumentException e) {
+                log.warn("Could not parse Set-Cookie header: {}", header, e);
+            }
+        }
+        return documents;
+    }
+
+    static Double parseExpires(String header) {
+        if (header == null) {
+            return null;
+        }
+        for (String part : header.split(";")) {
+            String trimmed = part.trim();
+            if (trimmed.regionMatches(true, 0, "expires=", 0, 8)) {
+                String dateStr = trimmed.substring(8).trim();
+                for (DateTimeFormatter formatter : DATE_FORMATTERS) {
+                    try {
+                        TemporalAccessor parsed = formatter.parse(dateStr);
+                        return (double) Instant.from(parsed).getEpochSecond();
+                    } catch (DateTimeParseException ignored) {
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    static List<Document> mergeCookies(List<Document> existingDocuments, List<Document> newCookies) {
+        List<Document> result = new ArrayList<>();
+        if (existingDocuments != null) {
+            for (Document doc : existingDocuments) {
+                result.add(new Document(doc));
+            }
+        }
+        if (newCookies == null || newCookies.isEmpty()) {
+            return result;
+        }
+        long nowSeconds = Instant.now().getEpochSecond();
+        for (Document newCookie : newCookies) {
+            String name = newCookie.getString("name");
+            String domain = newCookie.getString("domain");
+            String path = newCookie.getString("path");
+
+            Object expObj = newCookie.get("expires");
+            boolean isExpired = false;
+            if (expObj instanceof Number exp && exp.doubleValue() >= 0 && exp.doubleValue() <= nowSeconds) {
+                isExpired = true;
+            }
+
+            boolean matched = false;
+            for (int i = 0; i < result.size(); i++) {
+                Document existing = result.get(i);
+                if (name != null && name.equalsIgnoreCase(existing.getString("name"))
+                        && matchesDomain(domain, existing.getString("domain"))
+                        && matchesPath(path, existing.getString("path"))) {
+                    matched = true;
+                    if (isExpired) {
+                        result.remove(i);
+                    } else {
+                        existing.putAll(newCookie);
+                    }
+                    break;
+                }
+            }
+            if (!matched && !isExpired) {
+                result.add(newCookie);
+            }
+        }
+        return result;
+    }
+
+    private static boolean matchesDomain(String d1, String d2) {
+        if (d1 == null || d2 == null) {
+            return true;
+        }
+        String n1 = d1.toLowerCase().replaceFirst("^\\.+", "");
+        String n2 = d2.toLowerCase().replaceFirst("^\\.+", "");
+        return n1.equals(n2);
+    }
+
+    private static boolean matchesPath(String p1, String p2) {
+        if (p1 == null || p2 == null) {
+            return true;
+        }
+        return p1.equals(p2);
     }
 
     private static void addCookies(CookieManager manager, URI target, List<Document> documents) {
@@ -203,7 +391,8 @@ final class OAuthAuthorizationClient {
 
     private static boolean isFoursharedCookieDomain(String domain) {
         String normalizedDomain = domain.toLowerCase().replaceFirst("^\\.+", "");
-        return "4shared.com".equals(normalizedDomain) || normalizedDomain.endsWith(".4shared.com");
+        return "4shared.com".equals(normalizedDomain) || normalizedDomain.endsWith(".4shared.com")
+                || "127.0.0.1".equals(normalizedDomain) || "localhost".equals(normalizedDomain);
     }
 
     private static boolean isFoursharedHttps(URI uri) {
@@ -265,7 +454,7 @@ final class OAuthAuthorizationClient {
                 throw new CredentialException("4shared authorization was denied or cancelled");
             }
             String token = required(parameters, "oauth_token");
-            System.out.printf("Received 4shared OAuth callback for token %s%n", token);
+            log.info("Received 4shared OAuth callback for token {}", token);
             String verifier = parameters.get("oauth_verifier");
             if (verifier == null || verifier.isBlank()) {
                verifier = "";

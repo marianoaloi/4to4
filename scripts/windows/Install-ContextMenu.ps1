@@ -25,7 +25,11 @@ if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
 }
 
 $quotedScript = '"' + $scriptPath + '"'
-$powershell = Join-Path $PSHOME 'powershell.exe'
+$powershellExecutable = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+$powershell = Join-Path $PSHOME $powershellExecutable
+if (-not (Test-Path -LiteralPath $powershell -PathType Leaf)) {
+    throw "PowerShell executable not found: $powershell"
+}
 foreach ($menuLocation in $menuLocations) {
     New-Item -Path $menuLocation -Force | Out-Null
     Set-Item -LiteralPath $menuLocation -Value $menuLabel

@@ -4,9 +4,13 @@ import br.com.aloi.domain.AccountCredentials;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
+import java.net.http.HttpHeaders;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -81,5 +85,72 @@ class CredentialProviderTest {
         var callback = OAuthAuthorizationClient.parseForm("oauth_token=a%2Bb&oauth_verifier=x%2Fy%3D");
         assertEquals("a+b", callback.get("oauth_token"));
         assertEquals("x/y=", callback.get("oauth_verifier"));
+    }
+
+    @Test
+    void extractsResponseCookiesCorrectly() {
+        HttpHeaders headers = HttpHeaders.of(
+                Map.of("Set-Cookie", List.of(
+                        "session_id=abc123xyz; Domain=.4shared.com; Path=/; Secure; HttpOnly; Max-Age=3600",
+                        "tracker=trk456; Path=/sub"
+                )),
+                (k, v) -> true
+        );
+        URI requestUri = URI.create("https://api.4shared.com/v1_2/oauth/authorize");
+
+        List<Document> docs = OAuthAuthorizationClient.extractResponseCookies(headers, requestUri);
+        assertEquals(2, docs.size());
+
+        Document session = docs.stream().filter(d -> "session_id".equals(d.getString("name"))).findFirst().orElseThrow();
+        assertEquals("abc123xyz", session.getString("value"));
+        assertEquals(".4shared.com", session.getString("domain"));
+        assertEquals("/", session.getString("path"));
+        assertTrue(session.getBoolean("secure"));
+        assertTrue(session.getBoolean("httpOnly"));
+        assertNotNull(session.get("expires"));
+
+        Document tracker = docs.stream().filter(d -> "tracker".equals(d.getString("name"))).findFirst().orElseThrow();
+        assertEquals("trk456", tracker.getString("value"));
+        assertEquals("api.4shared.com", tracker.getString("domain"));
+        assertEquals("/sub", tracker.getString("path"));
+        assertFalse(tracker.getBoolean("secure"));
+    }
+
+    @Test
+    void mergesResponseCookiesUpdatingExistingAndAddingNew() {
+        Document existing1 = new Document("name", "session_id")
+                .append("value", "old_session")
+                .append("domain", ".4shared.com")
+                .append("path", "/");
+        Document existing2 = new Document("name", "persist_id")
+                .append("value", "persist_val")
+                .append("domain", ".4shared.com")
+                .append("path", "/");
+
+        Document updatedSession = new Document("name", "session_id")
+                .append("value", "new_session")
+                .append("domain", ".4shared.com")
+                .append("path", "/")
+                .append("secure", true);
+        Document brandNew = new Document("name", "new_cookie")
+                .append("value", "new_val")
+                .append("domain", ".4shared.com")
+                .append("path", "/");
+
+        List<Document> merged = OAuthAuthorizationClient.mergeCookies(
+                List.of(existing1, existing2),
+                List.of(updatedSession, brandNew)
+        );
+
+        assertEquals(3, merged.size());
+        Document session = merged.stream().filter(d -> "session_id".equals(d.getString("name"))).findFirst().orElseThrow();
+        assertEquals("new_session", session.getString("value"));
+        assertTrue(session.getBoolean("secure"));
+
+        Document persist = merged.stream().filter(d -> "persist_id".equals(d.getString("name"))).findFirst().orElseThrow();
+        assertEquals("persist_val", persist.getString("value"));
+
+        Document newlyAdded = merged.stream().filter(d -> "new_cookie".equals(d.getString("name"))).findFirst().orElseThrow();
+        assertEquals("new_val", newlyAdded.getString("value"));
     }
 }
