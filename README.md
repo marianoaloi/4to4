@@ -1,6 +1,6 @@
 # 4shared Connection
 
-Independent Java 21 Maven project for retrieving existing 4shared OAuth credentials and uploading files. The project has four modules:
+Independent Java 25 Maven project for retrieving existing 4shared OAuth credentials and uploading files. The project has five modules:
 
 - `4sharedTokenProvider` reads an account's stored OAuth accessor directly from MongoDB.
 - `4sharedUploader` signs and sends uploads and creates a runnable JAR containing its runtime dependencies.
@@ -11,7 +11,7 @@ No module imports, builds, or starts the legacy `4sharedjava`, `4sharedOauthOld`
 
 ## Build
 
-Requires JDK 21 and Maven 3.8 or newer.
+Requires JDK 25 and Maven 3.8 or newer.
 
 ```powershell
 mvn clean verify

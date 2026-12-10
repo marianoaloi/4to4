@@ -34,6 +34,7 @@ foreach ($menuLocation in $menuLocations) {
     New-Item -Path $menuLocation -Force | Out-Null
     Set-Item -LiteralPath $menuLocation -Value $menuLabel
     New-ItemProperty -LiteralPath $menuLocation -Name 'Icon' -Value 'shell32.dll,113' -PropertyType String -Force | Out-Null
+    New-ItemProperty -LiteralPath $menuLocation -Name 'Position' -Value 'Top' -PropertyType String -Force | Out-Null
 
     $commandLocation = Join-Path $menuLocation 'command'
     New-Item -Path $commandLocation -Force | Out-Null

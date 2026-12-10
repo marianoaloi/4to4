@@ -24,13 +24,30 @@ try {
     }
 
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+
+    
+    $javaExecutable = if ($env:JAVA_HOME) {
+        Join-Path $env:JAVA_HOME 'bin\java.exe'
+    } else {
+        (Get-Command java.exe -ErrorAction Stop).Source
+    }
+
+    $jarPath = Join-Path $repoRoot '4sharedCallAccessToken\target\4sharedCallAccessToken-1.0.0-jar-with-dependencies.jar'
+    if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
+        throw "Accounts JAR not found. Build it with: mvn -DskipTests package (from $repoRoot)"
+    }
+
+
+    $env:FOURSHARED_NODE_INSPECT_BRK = "false"
+    & $javaExecutable -cp $jarPath br.com.aloi.callaccesstoken.Main
+
     $jarPath = Join-Path $repoRoot '4sharedUploader\target\4shared-uploader-1.0.0-jar-with-dependencies.jar'
     if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
         throw "Uploader JAR not found. Build it with: mvn -DskipTests package (from $repoRoot)"
     }
 
     $env:FOURSHARED_POST_UPLOAD_DIRECTORY = 'C:\tmp\backup'
-    & "C:\Program Files\Java\jdk-21.0.12.1\bin\java.exe" -cp $jarPath br.com.aloi.uploader.MainSimple $folder.FullName
+    & $javaExecutable -cp $jarPath br.com.aloi.uploader.MainSimple $folder.FullName
     exit $LASTEXITCODE
 }
 catch {

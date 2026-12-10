@@ -1,6 +1,6 @@
 # 4shared Uploader
 
-Java 21 command-line uploader. See the repository root README for credential configuration and build instructions.
+Java 25 command-line uploader. See the repository root README for credential configuration and build instructions.
 
 ```powershell
 java -jar target\4shared-uploader-1.0.0-jar-with-dependencies.jar [--name REMOTE_NAME] [--move-to DIRECTORY] <file-or-directory>
