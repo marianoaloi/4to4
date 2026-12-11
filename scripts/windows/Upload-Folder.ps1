@@ -54,3 +54,8 @@ catch {
     [Console]::Error.WriteLine("4shared folder upload failed: {0}", $_.Exception.Message)
     exit 1
 }
+finally {
+    Write-Host
+    Write-Host 'Press any key to close this window...'
+    $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+}
